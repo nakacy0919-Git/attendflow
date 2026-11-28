@@ -618,16 +618,15 @@ async function runSync(manual=false){
  if(!navigator.onLine){syncMessage='オフライン：端末に保存済み';refreshSyncUI();return false}
  clearTimeout(syncTimer);syncRequested=false;busy=true;syncError='';refreshSyncUI();
  try{
-  let remote=await listRemote(),known=new Set(remote.map(o=>o.id)),pending=[...data.sync.pending],unsent=pending.filter(o=>!known.has(o.id)),beforeClasses=data.classes.map(c=>[c.id,JSON.stringify(seatSyncShape(c))]),beforeOps=new Set(Object.values(data.sync.winners).map(o=>o.id));
+  let remote=await listRemote(),known=new Set(remote.map(o=>o.id)),pending=[...data.sync.pending],unsent=pending.filter(o=>!known.has(o.id)),beforeClasses=data.classes.map(c=>[c.id,JSON.stringify(seatSyncShape(c))]),beforeOps={...data.sync.winners};
   for(let i=0;i<unsent.length;i+=250)await uploadOps(unsent.slice(i,i+250));
   // Confirm uploaded journal IDs using a new Drive listing; never clear an unverified change.
   let checked=verifiedPending(pending,remote);
   if(checked.missing.length||unsent.length){for(let attempt=0;attempt<3;attempt++){if(attempt)await new Promise(resolve=>setTimeout(resolve,350*attempt));remote=await listRemote();checked=verifiedPending(pending,remote);if(!checked.missing.length)break}}
   let confirmed=new Set(checked.confirmed.map(o=>o.id)),m=mergeOps(data.sync,remote);m={...m,pending:m.pending.filter(o=>!confirmed.has(o.id))};
-  let seatConflicts=[];for(let o of pending){let [cid,sid,dt]=JSON.parse(o.key);if(sid||dt||!o.value||!confirmed.has(o.id))continue;let latest=m.winners[o.key];if(latest?.id!==o.id&&latest?.value&&JSON.stringify(seatSyncShape(o.value))!==JSON.stringify(seatSyncShape(latest.value)))seatConflicts.push(o.value.name)}
-  // Only report the last local class write as a conflict; earlier queued edits are superseded locally.
-  seatConflicts=[...new Set(seatConflicts)].filter(name=>{let last=[...pending].reverse().find(o=>o.value?.name===name&&JSON.parse(o.key)[1]==='');let winner=last&&m.winners[last.key];return last&&confirmed.has(last.id)&&winner?.id!==last.id&&winner?.value&&JSON.stringify(seatSyncShape(last.value))!==JSON.stringify(seatSyncShape(winner.value))});
-  let received=remote.filter(o=>!beforeOps.has(o.id)&&!confirmed.has(o.id)).length,changedSeats=[];
+  let lastClassWrites=new Map();for(let o of pending){let [cid,sid,dt]=JSON.parse(o.key);if(!sid&&!dt&&newer(o,lastClassWrites.get(cid)))lastClassWrites.set(cid,o)}
+  let seatConflicts=[];for(let o of lastClassWrites.values()){let latest=m.winners[o.key];if(!o.value||!confirmed.has(o.id)||!latest?.value||latest.id===o.id)continue;if(JSON.stringify(seatSyncShape(o.value))!==JSON.stringify(seatSyncShape(latest.value)))seatConflicts.push(o.value.name)}
+  let received=Object.values(m.winners).filter(o=>newer(o,beforeOps[o.key])&&!confirmed.has(o.id)).length,changedSeats=[];
   if(dirty||layoutEditing){if(!internalSave({...data,sync:m}))throw Error('端末への保存に失敗しました。');syncMessage='保存済みデータを送信しました。編集中のため受信内容は未反映です。出欠・編集を保存して再同期してください。'}
   else{let next=materialize(m,data);changedSeats=next.classes.filter(c=>beforeClasses.find(v=>v[0]===c.id)?.[1]!==JSON.stringify(seatSyncShape(c))).map(c=>c.name);let changed=JSON.stringify([data.classes,data.records])!==JSON.stringify([next.classes,next.records]);if(!checked.missing.length){m={...m,lastSyncedAt:Date.now()};next={...next,sync:m}}if(!internalSave(next))throw Error('端末への保存に失敗しました。');selected=next.selected;loadDraft();if(changed||manual)render();if(!checked.missing.length)syncedAt=m.lastSyncedAt;syncMessage=changedSeats.length?'座席更新：'+changedSeats.join('、'):'同期完了・座席変更なし';syncMessage+='（送信確認 '+confirmed.size+'件）'}
   syncDiagnostics={sent:confirmed.size,received,changedSeats,at:Date.now()};
@@ -639,14 +638,24 @@ async function runSync(manual=false){
 }
 async function resendCurrentSeats(){
  if(!current()||dirty||layoutEditing||busy||authBusy||storageError)return notify('編集を保存して同期が終わってから操作してください。');
- if(!token||Date.now()>=expires)return notify('Google Driveへ再接続してください。');
+ if(!token||Date.now()>=expires||!metaValid(data.sync)||data.sync.account!==syncAccount)return notify('Google Driveへ再接続してください。');
  let original=current(),copy=Object.fromEntries(SEAT_FIELDS.filter(k=>Object.hasOwn(original,k)).map(k=>[k,JSON.parse(JSON.stringify(original[k]))]));
  if(!confirm(original.name+' のこの端末の座席を正しい配置として再送信しますか？ 他端末の座席配置が更新されます。名簿と出欠記録は変更しません。'))return;
- if(!await runSync(true))return notify(syncError||syncMessage||'先に同期を完了してください。');
- let latest=data.classes.find(c=>c.id===original.id);if(!sameActiveRoster(latest,original))return notify('クラウド側と名簿が異なります。再送信を中止しました。');
- let updated={...latest};for(let k of SEAT_FIELDS)delete updated[k];Object.assign(updated,copy);
- // Force a new class operation even if local values are identical. Use the latest synced roster.
- let m=queueChanges(data.sync,[{key:keyFor(updated.id),value:updated}]);if(!internalSave({...data,classes:data.classes.map(c=>c.id===updated.id?updated:c),sync:m}))return notify('端末への保存に失敗しました。');render();let ok=await runSync(true);notify(ok?'座席配置の再送信を確認しました。iPadで今すぐ同期してください。':syncError||syncMessage||'再送信できませんでした。')
+ // Pull the journal without replacing the locally displayed seating. Rebase only
+ // the seat fields onto the latest class, and leave the original intact if any check fails.
+ clearTimeout(syncTimer);syncRequested=false;busy=true;syncError='';refreshSyncUI();
+ let prepared=false;
+ try{
+  let remote=await listRemote(),m=mergeOps(data.sync,remote),latest=m.winners[keyFor(original.id)]?.value;
+  if(dirty||layoutEditing)throw Error('編集中のため中止しました。保存してやり直してください。');
+  if(!sameActiveRoster(latest,original))throw Error('クラウド側と名簿が異なります。座席を上書きせずに中止しました。');
+  let updated={...latest};for(let k of SEAT_FIELDS)delete updated[k];Object.assign(updated,copy);
+  m=queueChanges(m,[{key:keyFor(updated.id),value:updated}]);let next=materialize(m,data);
+  if(!internalSave(next))throw Error('端末への保存に失敗しました。');selected=next.selected;loadDraft();render();prepared=true;
+ }catch(e){syncError=e.message||'再送信の準備に失敗しました。';notify(syncError)}
+ finally{busy=false;refreshSyncUI()}
+ if(!prepared)return;
+ let ok=await runSync(true);notify(ok?'座席配置の再送信を確認しました。iPadで今すぐ同期してください。':syncError||syncMessage||'再送信できませんでした。')
 }
 let gisReloading=false;
 function reloadGIS(){if(gisReloading||globalThis.google?.accounts?.oauth2)return;gisReloading=true;let s=el('script');s.src='https://accounts.google.com/gsi/client';s.async=true;s.onload=()=>{gisReloading=false;if(globalThis.google?.accounts?.oauth2){syncError='';syncDetail='';refreshSyncUI();notify('Google認証を読み込めました。もう一度接続してください。')}};s.onerror=()=>{gisReloading=false;s.remove();notify('Google認証を取得できません。学校のネットワーク制限も確認してください。')};document.head.append(s)}
